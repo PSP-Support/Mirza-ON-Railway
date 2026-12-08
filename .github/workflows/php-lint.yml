@@ -3,7 +3,11 @@ name: PHP syntax check
 on:
   push:
     branches:
+      - main
       - update/mirzabot-0.9.5
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 jobs:
