@@ -613,6 +613,43 @@ function config_get(string $scope, string $name, $default = null)
     return array_key_exists($name, $all) ? $all[$name] : $default;
 }
 
+function pay_user_list(string $name): array
+{
+    $list = config_get('pay', $name);
+    $list = is_string($list) ? json_decode($list, true) : [];
+    return is_array($list) ? array_values(array_map('strval', $list)) : [];
+}
+function pay_user_list_save(string $name, array $list): void
+{
+    config_set('pay', $name, json_encode(array_values(array_unique(array_map('strval', $list)))));
+}
+function pay_user_lists_locked(callable $fn)
+{
+    global $pdo;
+    $got = (int) $pdo->query("SELECT GET_LOCK('paysetting_auto_lists', 5)")->fetchColumn();
+    try {
+        return $fn();
+    } finally {
+        if ($got === 1) {
+            $pdo->query("SELECT RELEASE_LOCK('paysetting_auto_lists')");
+        }
+    }
+}
+function card_autoconfirm_mode(): string
+{
+    return config_get('pay', 'autoconfirm_mode') === 'whitelist' ? 'whitelist' : 'blacklist';
+}
+function card_autoconfirm_allowed($userId): bool
+{
+    $id = (string) $userId;
+    if (in_array($id, pay_user_list('Exception_auto_cart'), true)) {
+        return false;
+    }
+    if (card_autoconfirm_mode() === 'whitelist') {
+        return in_array($id, pay_user_list('Whitelist_auto_cart'), true);
+    }
+    return true;
+}
 function config_set(string $scope, string $name, $value): void
 {
     global $pdo;
@@ -1082,6 +1119,14 @@ function releaseDiscountCode($code, $userId): void
     $pdo->prepare("UPDATE discountsell SET usedDiscount = CAST(usedDiscount AS UNSIGNED) - 1 WHERE codeDiscount = ? AND CAST(usedDiscount AS UNSIGNED) > 0")->execute([$code]);
     $pdo->prepare("DELETE FROM giftcodeconsumed WHERE id_user = ? AND code = ? LIMIT 1")->execute([$userId, $code]);
     clearSelectCache('discountsell');
+}
+function admin_order_price(array $owner, array $product): int
+{
+    $price = floatval($product['price_product']);
+    if (intval($owner['pricediscount'] ?? 0) != 0) {
+        $price = $price - ($price * $owner['pricediscount']) / 100;
+    }
+    return (int) max(0, round($price));
 }
 function cancelPendingGatewayOrders($id_user): void
 {
@@ -2362,7 +2407,7 @@ function bottext_apply_overrides(array &$base, $lang)
 }
 function extendMethodKeys()
 {
-    return ['resetVolumeTime', 'addTimeVolumeNextMonth', 'resetTimeAddVolume', 'resetVolumeAddTime', 'addTimeConvertVolume'];
+    return ['resetVolumeTime', 'addTimeVolumeNextMonth', 'resetTimeAddVolume', 'resetVolumeAddTime', 'addTimeConvertVolume', 'smartRenew'];
 }
 function extendMethodLabels()
 {
@@ -2384,6 +2429,25 @@ function extendMethodLabels()
                 $labels[trim($label)] = $key;
         }
     }
+    $legacyLabels = [
+        'اضافه شدن زمان و تبدیل حجم کل به حجم باقی مانده' => 'addTimeConvertVolume',
+        'اضافه شدن زمان و حجم به ماه بعد' => 'addTimeVolumeNextMonth',
+        'ریست زمان و اضافه کردن حجم قبلی' => 'resetTimeAddVolume',
+        'ریست شدن حجم و اضافه شدن زمان' => 'resetVolumeAddTime',
+        'Adding time and converting total volume to remaining volume' => 'addTimeConvertVolume',
+        'Adding time and volume to the next month' => 'addTimeVolumeNextMonth',
+        'Reset time and add previous volume' => 'resetTimeAddVolume',
+        'Reset volume and add time' => 'resetVolumeAddTime',
+        'Добавление времени и преобразование общего объёма в остаточный' => 'addTimeConvertVolume',
+        'Добавление времени и объёма на следующий месяц' => 'addTimeVolumeNextMonth',
+        'Сброс времени и добавление предыдущего объёма' => 'resetTimeAddVolume',
+        'Сброс объёма и добавление времени' => 'resetVolumeAddTime',
+        '添加时间并将总流量转换为剩余流量' => 'addTimeConvertVolume',
+        '将时间和流量添加到下个月' => 'addTimeVolumeNextMonth',
+        '重置时间并添加之前的流量' => 'resetTimeAddVolume',
+        '重置流量并添加时间' => 'resetVolumeAddTime',
+    ];
+    $labels += $legacyLabels;
     return $labels;
 }
 function extendMethodKey($value, $default = 'resetVolumeTime')
@@ -2895,4 +2959,41 @@ function mirzaEnsureInstallerRemoved()
     if (!mirzaRemoveInstallerPath($installerDirectory)) {
         mirzaStopForInstaller('Mirza install folder still exists and could not be removed automatically; delete it manually to enable the bot.');
     }
+}
+
+function extend_product_keyboard(array $invoice, array $user, ?string $category, ?string $month, string $backCallback): string
+{
+    global $pdo, $textbotlang;
+    $sql = "SELECT * FROM product WHERE (Location = :loc OR Location = '/all') AND agent = :agent AND one_buy_status = '0'";
+    $params = [':loc' => $invoice['Service_location'], ':agent' => $user['agent']];
+    if ($category !== null) {
+        $sql .= " AND category = :category";
+        $params[':category'] = $category;
+    }
+    if ($month !== null && $month !== '') {
+        $sql .= " AND Service_time = :monthe";
+        $params[':monthe'] = $month;
+    }
+    $sql .= " ORDER BY display_order, id";
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute($params);
+    $showPrice = config_get('shop', "statusshowprice");
+    $kb = ['inline_keyboard' => []];
+    while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+        $hidden = json_decode((string) $row['hide_panel'], true);
+        if (is_array($hidden) && in_array($invoice['Service_location'], $hidden))
+            continue;
+        $price = $row['price_product'];
+        if (intval($user['pricediscount']) != 0)
+            $price = $price - ($price * $user['pricediscount']) / 100;
+        $label = $row['name_product'];
+        if ($showPrice != "offshowprice")
+            $label .= " - " . number_format($price) . $textbotlang['common']['labels']['tomanUnit'];
+        $kb['inline_keyboard'][] = [['text' => $label, 'callback_data' => "serviceextendselect_" . $row['code_product']]];
+    }
+    if ($invoice['name_product'] == $textbotlang['users']['customSellVolume']['btnVolume'] || $invoice['name_product'] == $textbotlang['users']['customSellVolume']['btnService']) {
+        $kb['inline_keyboard'][] = [['text' => $textbotlang['keyboard']['selectCurrentService'], 'callback_data' => "serviceextendselect_pre"]];
+    }
+    $kb['inline_keyboard'][] = [['text' => $textbotlang['keyboard']['backToPreviousMenu'], 'callback_data' => $backCallback]];
+    return json_encode($kb);
 }
