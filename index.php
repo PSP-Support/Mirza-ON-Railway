@@ -233,6 +233,28 @@ if ($user['User_Status'] == "block" && !in_array($from_id, $admin_ids)) {
     sendmessage($from_id, $textblock, null, 'html');
     return;
 }
+$sessionTimeoutMin = max(0, intval($setting['session_timeout_min'] ?? 0));
+$lastActive = intval($user['last_message_time']);
+if (
+    $sessionTimeoutMin > 0
+    && $lastActive > 0
+    && !in_array($user['step'], ['none', 'home', '', null, 'cart_to_cart_user', 'getresidcurrency', 'get_step_payment', 'get_step_payment_service', 'get_step_payment_buy', 'gettextticket', 'getextsupport', 'getmessageAsuser'], true)
+    && !in_array($from_id, $admin_ids)
+    && (time() - $lastActive) > $sessionTimeoutMin * 60
+    && !in_array($text, ['/start', 'start'], true)
+    && $datain != 'start'
+    && strpos((string) $text, '/start ') === false
+) {
+    update("user", "Processing_value", "0", "id", $from_id);
+    update("user", "Processing_value_one", "0", "id", $from_id);
+    update("user", "Processing_value_tow", "0", "id", $from_id);
+    update("user", "Processing_value_four", "0", "id", $from_id);
+    step('home', $from_id);
+    $pdo->prepare("UPDATE user SET last_message_time = ?, message_count = '1' WHERE id = ?")->execute([time(), $from_id]);
+    clearSelectCache('user');
+    sendmessage($from_id, $textbotlang['users']['sessionExpired'], $keyboard, 'html');
+    return;
+}
 #---------anti spam--------------#
 $timebot = time();
 $TimeLastMessage = $timebot - intval($user['last_message_time']);
@@ -876,10 +898,13 @@ if ($text == "/start" || $datain == "start" || $text == "start") {
     }
     $DataUserOut = $ManagePanel->DataUser($nameloc['Service_location'], $nameloc['username']);
     if (isset($DataUserOut['msg']) && $DataUserOut['msg'] == "User not found") {
-        update("invoice", "Status", "disabledn", "id_invoice", $nameloc['id_invoice']);
-        sendmessage($from_id, $textbotlang['users']['status']['userNotFound'], $keyboard, 'html');
-        step('home', $from_id);
-        return;
+        $DataUserOut = $ManagePanel->DataUser($nameloc['Service_location'], $nameloc['username']);
+        if (isset($DataUserOut['msg']) && $DataUserOut['msg'] == "User not found") {
+            update("invoice", "Status", "disabledn", "id_invoice", $nameloc['id_invoice']);
+            sendmessage($from_id, $textbotlang['users']['status']['userNotFound'], $keyboard, 'html');
+            step('home', $from_id);
+            return;
+        }
     }
     if ($DataUserOut['status'] == "Unsuccessful") {
         sendmessage($from_id, $textbotlang['users']['status']['panelNotConnected'], $keyboard, 'html');
@@ -1500,7 +1525,9 @@ if ($text == "/start" || $datain == "start" || $text == "start") {
         step('gettimecustomvolomforextend', $from_id);
         return;
     }
-    if ($setting['statuscategory'] == "offcategory") {
+    if ($setting['statuscategory'] == "offcategory" && $setting['statuscategorygenral'] == "oncategorys") {
+        Editmessagetext($from_id, $message_id, $textbotlang['users']['extend']['selectservice'], KeyboardCategory($nameloc['Service_location'], $user['agent'], "product_" . $nameloc['id_invoice'], "extcategorynames_"));
+    } elseif ($setting['statuscategory'] == "offcategory") {
         $stmt = $pdo->prepare("SELECT * FROM product WHERE (Location = :service_location OR Location = '/all') AND agent = :agent AND one_buy_status = '0' ORDER BY display_order, id");
         $stmt->execute([
             ':service_location' => $nameloc['Service_location'],
@@ -1570,6 +1597,11 @@ if ($text == "/start" || $datain == "start" || $text == "start") {
     $monthenumber = $dataget[1];
     $userdate = json_decode($user['Processing_value'], true);
     $nameloc = select("invoice", "*", "id_invoice", $userdate['id_invoice'], "select");
+    if ($setting['statuscategorygenral'] == "oncategorys") {
+        savedata("save", "extmonth", $monthenumber);
+        Editmessagetext($from_id, $message_id, $textbotlang['users']['extend']['selectservice'], KeyboardCategory($nameloc['Service_location'], $user['agent'], "product_" . $nameloc['id_invoice'], "extcategorynames_"));
+        return;
+    }
     $stmt = $pdo->prepare("SELECT * FROM product WHERE (Location = :service_location OR Location = '/all') AND agent = :agent AND Service_time = :monthe AND one_buy_status = '0' ORDER BY display_order, id");
     $stmt->execute([
         ':service_location' => $nameloc['Service_location'],
@@ -1930,10 +1962,6 @@ if ($text == "/start" || $datain == "start" || $text == "start") {
             'parse_mode' => "HTML"
         ]);
     }
-    if ($nameloc['name_product'] == $textbotlang['common']['labels']['testService2']) {
-        update("invoice", "name_product", $prodcut['name_product'], "id_invoice", $nameloc['id_invoice']);
-        update("invoice", "price_product", $prodcut['price_product'], "id_invoice", $nameloc['id_invoice']);
-    }
     $extend = $ManagePanel->extend($marzban_list_get['Methodextend'], $prodcut['Volume_constraint'], $prodcut['Service_time'], $nameloc['username'], $prodcut['code_product'], $marzban_list_get['code_panel']);
     if ($extend['status'] == false) {
         addBalance($from_id, $pricelastextend);
@@ -1952,6 +1980,10 @@ if ($text == "/start" || $datain == "start" || $text == "start") {
             ]);
         }
         return;
+    }
+    if ($nameloc['name_product'] == $textbotlang['common']['labels']['testService2']) {
+        update("invoice", "name_product", $prodcut['name_product'], "id_invoice", $nameloc['id_invoice']);
+        update("invoice", "price_product", $prodcut['price_product'], "id_invoice", $nameloc['id_invoice']);
     }
     if ($cashbackextend) {
         sendmessage($from_id, sprintf($textbotlang['users']['extend']['giftCharged'], $cashbackextend), null, 'HTML');
@@ -3589,7 +3621,7 @@ if ($text == "/start" || $datain == "start" || $text == "start") {
             }
             if ($setting['statuscategorygenral'] == "oncategorys") {
                 $marzban_list_get = select("marzban_panel", "*", "name_panel", $location, "select");
-                if ($setting['statusnamecustom'] == 'onnamecustom') {
+                if ($statusnote) {
                     $backtarget = "buyback";
                 } else {
                     $backtarget = "backuser";
@@ -3690,10 +3722,13 @@ if ($text == "/start" || $datain == "start" || $text == "start") {
         step('gettimecustomvol', $from_id);
         return;
     }
+    $activePanelCount = $pdo->prepare("SELECT COUNT(*) FROM marzban_panel WHERE status = 'active' AND (agent = :agent OR agent = 'all')");
+    $activePanelCount->execute([':agent' => $user['agent']]);
+    $panelBack = $activePanelCount->fetchColumn() == 1 ? ($statusnote ? "buyback" : "backuser") : "buybacktow";
     if ($setting['statuscategory'] == "offcategory") {
         if ($setting['statuscategorygenral'] == "oncategorys") {
             $marzban_list_get = select("marzban_panel", "*", "name_panel", $location, "select");
-            Editmessagetext($from_id, $message_id, $textbotlang['users']['sell']['selectCategory'], KeyboardCategory($location, $user['agent'], "buybacktow"));
+            Editmessagetext($from_id, $message_id, $textbotlang['users']['sell']['selectCategory'], KeyboardCategory($location, $user['agent'], $panelBack));
         } else {
             $query = "SELECT * FROM product WHERE (Location = :loc OR Location = '/all') AND agent = :agent ORDER BY display_order, id";
             $queryParams = [':loc' => $location, ':agent' => $user['agent']];
@@ -3725,9 +3760,26 @@ if ($text == "/start" || $datain == "start" || $text == "start") {
         $statuscustomvolume = json_decode($marzban_list_get['customvolume'], true)[$user['agent']];
         if ($statuscustomvolume == "1" && $marzban_list_get['type'] != "Manualsale")
             $statuscustom = true;
-        $monthkeyboard = keyboardTimeCategory($marzban_list_get['name_panel'], $user['agent'], "productmonth_", "buybacktow", $statuscustom, false);
+        $monthkeyboard = keyboardTimeCategory($marzban_list_get['name_panel'], $user['agent'], "productmonth_", $panelBack, $statuscustom, false);
         Editmessagetext($from_id, $message_id, $textbotlang['users']['sell']['selectDuration'], $monthkeyboard);
     }
+} elseif ($datain == "extendcatback") {
+    $userdate = json_decode($user['Processing_value'], true);
+    $nameloc = select("invoice", "*", "id_invoice", $userdate['id_invoice'] ?? '', "select");
+    if (!$nameloc || !invoiceBelongsToUser($nameloc, $from_id)) {
+        sendmessage($from_id, $textbotlang['users']['extend']['error'], null, 'HTML');
+        return;
+    }
+    Editmessagetext($from_id, $message_id, $textbotlang['users']['extend']['selectservice'], KeyboardCategory($nameloc['Service_location'], $user['agent'], "product_" . $nameloc['id_invoice'], "extcategorynames_"));
+} elseif (preg_match('/^extcategorynames_(\d+)$/', $datain, $dataget)) {
+    $catname = select("category", "remark", "id", $dataget[1], "select")['remark'] ?? null;
+    $userdate = json_decode($user['Processing_value'], true);
+    $nameloc = select("invoice", "*", "id_invoice", $userdate['id_invoice'] ?? '', "select");
+    if ($catname === null || !$nameloc || !invoiceBelongsToUser($nameloc, $from_id)) {
+        sendmessage($from_id, $textbotlang['users']['extend']['error'], null, 'HTML');
+        return;
+    }
+    Editmessagetext($from_id, $message_id, $textbotlang['users']['extend']['selectservice'], extend_product_keyboard($nameloc, $user, $catname, $userdate['extmonth'] ?? null, "extendcatback"));
 } elseif (preg_match('/^categorynames_(.*)/', $datain, $dataget)) {
     $categorynames = $dataget[1];
     $categorynames = select("category", "remark", "id", $categorynames, "select")['remark'];
